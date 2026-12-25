@@ -150,4 +150,4 @@ with st.sidebar:
         max_value=10_000_000,
         value=int(preset["current_price"]),
         step=5_000,
-    
+    )
