@@ -1,82 +1,153 @@
-import streamlit as st
-import numpy as np
+"""
+app.py
+GoalShield: Probability-based goal funding simulator built on monte_carlo.py and stress_tests.py.
+"""
+
+from __future__ import annotations
+
 import matplotlib.pyplot as plt
+import numpy as np
+import streamlit as st
 
-st.set_page_config(page_title="Groww Goal-First Quant Simulator", layout="wide")
+from monte_carlo import GoalParams, ShockSpec, run_simulation
+from stress_tests import compare_deadband_impact, run_stress_matrix
 
-st.title("🎯 Goal-as-a-Liability: Quant Funding Simulator")
-st.caption("Interactive Monte Carlo stress-test for Aarav's 24-month bike goal (PMx 2027 Round 1)")
-
-# --- SIDEBAR CONTROLS ---
-st.sidebar.header("1. Goal & Cashflow Inputs")
-start_corpus = st.sidebar.number_input("Starting Savings (₹)", value=40000, step=5000)
-monthly_sip = st.sidebar.slider("Monthly SIP (₹)", 1000, 10000, 3000, step=250)
-bike_price = st.sidebar.number_input("Bike Price Today (₹)", value=120000, step=5000)
-inflation = st.sidebar.slider("Annual Inflation (%)", 2.0, 15.0, 5.0, step=0.5) / 100
-
-st.sidebar.header("2. Allocation & Risk Controls")
-w_eq_y1 = st.sidebar.slider("Year 1 Equity Weight (%)", 0, 100, 35, step=5) / 100
-w_eq_y2_h1 = st.sidebar.slider("Months 13–18 Equity (%)", 0, 100, 20, step=5) / 100
-w_eq_y2_h2 = st.sidebar.slider("Months 19–24 Equity (%)", 0, 100, 0, step=5) / 100
-
-st.sidebar.header("3. Macro Shock Stress-Test")
-shock_type = st.sidebar.selectbox(
-    "Apply Scenario",
-    ["None (Base Case)", "Month 18 Dip (-15%)", "Month 12 Rally (+25%)", "Year 1 Inflation Shock (10%)"]
+st.set_page_config(
+    page_title="GoalShield | Probability-First Goal Simulator",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
-fat_tails = st.sidebar.checkbox("Use Fat-Tail Distribution (Student-t)", value=True)
 
-# --- CALCULATIONS ---
-np.random.seed(42)
-N_SIMS = 10_000
-MONTHS = 24
+# Minimalist Groww-inspired styling (clean typography, subtle borders, zero emojis)
+st.markdown(
+    """
+    <style>
+        .block-container {
+            padding-top: 2rem;
+            padding-bottom: 2rem;
+            max-width: 1180px;
+        }
+        h1, h2, h3 {
+            letter-spacing: -0.02em;
+            font-weight: 600;
+        }
+        .gs-subtitle {
+            color: #8b949e;
+            font-size: 0.98rem;
+            margin-top: -0.6rem;
+            margin-bottom: 1.4rem;
+        }
+        .gs-card {
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 10px;
+            padding: 1rem 1.2rem;
+            background: rgba(15, 23, 42, 0.04);
+            margin-bottom: 1rem;
+        }
+        .gs-card-title {
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #00d09c;
+            font-weight: 600;
+            margin-bottom: 0.35rem;
+        }
+        .gs-card-body {
+            font-size: 0.95rem;
+            line-height: 1.45;
+        }
+        .gs-divider {
+            border-top: 1px solid rgba(148, 163, 184, 0.18);
+            margin: 1.2rem 0;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-if shock_type == "Year 1 Inflation Shock (10%)":
-    target = bike_price * 1.10 * (1 + inflation)
-else:
-    target = bike_price * ((1 + inflation) ** 2)
 
-r_debt_m = (1 + 0.07) ** (1/12) - 1
-mu_eq_m = (1 + 0.12) ** (1/12) - 1
-sig_eq_m = 0.18 / np.sqrt(12)
+PRESETS = {
+    "Bike (24m - Aarav Benchmark)": {
+        "start_corpus": 40_000,
+        "monthly_sip": 3_000,
+        "horizon_months": 24,
+        "current_price": 120_000,
+        "annual_inflation": 5.0,
+    },
+    "Laptop & Gear (12m)": {
+        "start_corpus": 20_000,
+        "monthly_sip": 4_500,
+        "horizon_months": 12,
+        "current_price": 75_000,
+        "annual_inflation": 6.0,
+    },
+    "Wedding / Family Event (36m)": {
+        "start_corpus": 75_000,
+        "monthly_sip": 8_000,
+        "horizon_months": 36,
+        "current_price": 350_000,
+        "annual_inflation": 7.0,
+    },
+    "Custom Goal": {
+        "start_corpus": 50_000,
+        "monthly_sip": 5_000,
+        "horizon_months": 24,
+        "current_price": 180_000,
+        "annual_inflation": 6.0,
+    },
+}
 
-w_path = np.array([w_eq_y1]*12 + [w_eq_y2_h1]*6 + [w_eq_y2_h2]*6)
-wealth = np.full(N_SIMS, float(start_corpus))
 
-for m in range(MONTHS):
-    if fat_tails:
-        # Student-t with df=5 models realistic market crashes better than a bell curve
-        eq_ret = mu_eq_m + sig_eq_m * np.random.standard_t(df=5, size=N_SIMS) * np.sqrt(3/5)
-    else:
-        eq_ret = np.random.normal(mu_eq_m, sig_eq_m, N_SIMS)
+def build_glidepath(horizon_months: int, initial_eq: float, final_eq: float) -> np.ndarray:
+    """Linear step-down equity glide path from initial_eq to final_eq."""
+    if horizon_months <= 1:
+        return np.array([final_eq], dtype=np.float64)
+    return np.linspace(initial_eq, final_eq, horizon_months, dtype=np.float64)
 
-    if shock_type == "Month 18 Dip (-15%)" and (m + 1) == 18:
-        eq_ret -= 0.15
-    elif shock_type == "Month 12 Rally (+25%)" and (m + 1) == 12:
-        eq_ret += 0.25
 
-    port_ret = w_path[m] * eq_ret + (1 - w_path[m]) * r_debt_m
-    wealth = wealth * (1 + port_ret) + monthly_sip
+def format_inr(value: float) -> str:
+    return f"Rs. {value:,.0f}"
 
-prob_hit = np.mean(wealth >= target) * 100
-median_val = np.median(wealth)
-cvar_95 = np.mean(wealth[wealth <= np.percentile(wealth, 5)])
 
-# --- METRICS ROW ---
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Inflation-Adjusted Target", f"₹{target:,.0f}")
-c2.metric("Funding Probability", f"{prob_hit:.1f}%")
-c3.metric("Median Ending Wealth", f"₹{median_val:,.0f}")
-c4.metric("Worst 5% Avg (CVaR)", f"₹{cvar_95:,.0f}")
+def style_axes(ax: plt.Axes) -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#cbd5e1")
+    ax.spines["bottom"].set_color("#cbd5e1")
+    ax.grid(axis="y", linestyle="--", linewidth=0.6, alpha=0.35)
 
-# --- PLOT ---
-fig, ax = plt.subplots(figsize=(9, 4.2))
-ax.hist(wealth / 1000, bins=60, color="#00B386", alpha=0.65, label="10,000 Simulated Futures")
-ax.axvline(target / 1000, color="#D93025", linestyle="--", linewidth=2, label=f"Target: ₹{target:,.0f}")
-ax.axvline(cvar_95 / 1000, color="#1F2937", linestyle=":", linewidth=1.8, label=f"5% CVaR: ₹{cvar_95:,.0f}")
-ax.set_xlabel("Ending Corpus (₹ Thousands)")
-ax.set_ylabel("Number of Futures")
-ax.legend()
-st.pyplot(fig)
 
-st.caption("Assumptions: 7% Debt MF p.a., 12% Equity mean p.a., 18% volatility. Hypothetical educational simulation; not investment advice.")
+# Sidebar Controls
+with st.sidebar:
+    st.markdown("### Goal Configuration")
+    preset_name = st.selectbox("Goal preset", list(PRESETS.keys()), index=0)
+    preset = PRESETS[preset_name]
+
+    start_corpus = st.number_input(
+        "Starting corpus (Rs.)",
+        min_value=0,
+        max_value=5_000_000,
+        value=int(preset["start_corpus"]),
+        step=5_000,
+    )
+    monthly_sip = st.number_input(
+        "Monthly SIP (Rs.)",
+        min_value=0,
+        max_value=500_000,
+        value=int(preset["monthly_sip"]),
+        step=500,
+    )
+    horizon_months = st.slider(
+        "Horizon (months)",
+        min_value=6,
+        max_value=60,
+        value=int(preset["horizon_months"]),
+        step=3,
+    )
+    current_price = st.number_input(
+        "Current goal price (Rs.)",
+        min_value=10_000,
+        max_value=10_000_000,
+        value=int(preset["current_price"]),
+        step=5_000,
+    
